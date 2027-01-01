@@ -1,0 +1,84 @@
+name: "Copilot Setup Steps"
+
+# This workflow configures the environment for GitHub Copilot Agent with gh-aw MCP server
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/copilot-setup-steps.yml
+
+jobs:
+  # The job MUST be called 'copilot-setup-steps' to be recognized by GitHub Copilot Agent
+  copilot-setup-steps:
+    runs-on: ubuntu-latest
+
+    # Set minimal permissions for setup steps
+    # Copilot Agent receives its own token with appropriate permissions
+    permissions:
+      contents: read
+
+    # Setup steps run before the agent firewall is enabled, so pinned tool and
+    # dependency downloads that the agent needs for lint and cli-exercise happen here.
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install gh-aw extension
+        uses: github/gh-aw-actions/setup-cli@221ba4f4319de6b8e809d1a15528b3ae6a818aa5 # v1.0.1
+        with:
+          version: v1.0.1
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Install golangci-lint
+        run: |
+          set -euo pipefail
+          version="$(cat .github/golangci-lint-version)"
+          sudo mkdir -p /opt/golangci-lint/bin
+          sudo chown -R "$(id -u):$(id -g)" /opt/golangci-lint
+          GOBIN=/opt/golangci-lint/bin go install "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@${version}"
+          sudo ln -sf /opt/golangci-lint/bin/golangci-lint /usr/local/bin/golangci-lint
+          golangci-lint version
+      - name: Prefetch Go modules
+        run: |
+          set -euo pipefail
+          go mod download
+          go -C .github/skills/cli-exercise/tool mod download
+      - name: Install cli-exercise helper, tui-test, ffmpeg, and font
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
+          sudo mkdir -p /opt/cli-exercise/bin /opt/cli-exercise/native /opt/cli-exercise/native-src
+          sudo chown -R "$(id -u):$(id -g)" /opt/cli-exercise
+          skill=.github/skills/cli-exercise
+          go -C "$skill/tool" build -mod=readonly -trimpath -buildvcs=false -o /opt/cli-exercise/bin/cli-exercise .
+          # v0.1.2's bundled engine has the cell-reading crash fixed by microsoft/tui-test#335.
+          # Keep the native build on that exact fix until a compatible release is available.
+          native_revision=c15614cc95a202b48945befd0fd82e061e84e221
+          native_source=/opt/cli-exercise/native-src
+          curl -fsSL "https://codeload.github.com/microsoft/tui-test/tar.gz/$native_revision" |
+            tar -xz --strip-components=1 -C "$native_source"
+          # cli-exercise uses Alacritty and its own checked renderer, not optional backends.
+          sed -i 's/^tui-test = { workspace = true, features = .* }$/tui-test = { workspace = true }/' \
+            "$native_source/crates/tui-test-ffi/Cargo.toml"
+          grep -Fxq 'tui-test = { workspace = true }' "$native_source/crates/tui-test-ffi/Cargo.toml"
+          cargo --version
+          rustc --version
+          CARGO_TARGET_DIR=/opt/cli-exercise/native-build \
+            cargo build --locked --manifest-path "$native_source/Cargo.toml" -p tui-test-ffi
+          install -m 644 /opt/cli-exercise/native-build/debug/libtui_test_ffi.so \
+            /opt/cli-exercise/native/libtui_test_ffi.so
+          /opt/cli-exercise/bin/cli-exercise --skill-root "$skill" preflight check \
+            --native-library /opt/cli-exercise/native/libtui_test_ffi.so --format mp4 \
+            --output /opt/cli-exercise/preflight.json
+          cat > /opt/cli-exercise/README.txt <<'TXT'
+          Prebuilt cli-exercise helper: /opt/cli-exercise/bin/cli-exercise
+          tui-test Go binding: v0.1.2
+          tui-test native revision: c15614cc95a202b48945befd0fd82e061e84e221 (Alacritty only)
+          tui-test native library: /opt/cli-exercise/native/libtui_test_ffi.so
+          Preflight receipt: /opt/cli-exercise/preflight.json
+          golangci-lint: /usr/local/bin/golangci-lint
+          TXT

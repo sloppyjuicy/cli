@@ -1,36 +1,79 @@
 package shared
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"slices"
 	"strings"
 
-	"github.com/AlecAivazis/survey/v2"
 	"github.com/MakeNowJust/heredoc"
-	"github.com/cli/cli/api"
-	"github.com/cli/cli/internal/authflow"
-	"github.com/cli/cli/internal/ghinstance"
-	"github.com/cli/cli/pkg/iostreams"
-	"github.com/cli/cli/pkg/prompt"
+	"github.com/cli/cli/v2/api"
+	"github.com/cli/cli/v2/internal/authflow"
+	"github.com/cli/cli/v2/internal/browser"
+	"github.com/cli/cli/v2/internal/gh"
+	"github.com/cli/cli/v2/internal/gh/ghtelemetry"
+	"github.com/cli/cli/v2/pkg/cmd/ssh-key/add"
+	"github.com/cli/cli/v2/pkg/cmdutil"
+	"github.com/cli/cli/v2/pkg/iostreams"
+	"github.com/cli/cli/v2/pkg/ssh"
 )
 
+const defaultSSHKeyTitle = "GitHub CLI"
+
 type iconfig interface {
-	Get(string, string) (string, error)
-	Set(string, string, string) error
-	Write() error
+	Login(string, string, string, string, bool) (bool, error)
+	LoginRefreshable(string, string, gh.Credential, string, bool) (bool, error)
+	UsersForHost(string) []string
 }
 
 type LoginOptions struct {
-	IO          *iostreams.IOStreams
-	Config      iconfig
-	HTTPClient  *http.Client
-	Hostname    string
-	Interactive bool
-	Web         bool
-	Scopes      []string
-	Executable  string
+	IO               *iostreams.IOStreams
+	Config           iconfig
+	HTTPClient       *http.Client
+	PlainHTTPClient  *http.Client
+	Hostname         string
+	Interactive      bool
+	Web              bool
+	Scopes           []string
+	GitProtocol      string
+	Prompter         Prompt
+	Browser          browser.Browser
+	CredentialFlow   *GitCredentialFlow
+	SecureStorage    bool
+	SkipSSHKeyPrompt bool
+	CopyToClipboard  bool
+	Expiring         bool
 
-	sshContext sshContext
+	// ExpiringExplicitlyRequested reports that the user passed --no-expiring=false to force expiring credentials. A
+	// pasted token can never be expiring, so the paste option is suppressed only in this case. The default or a
+	// config-derived preference does not suppress paste: choosing it simply yields a non-expiring token.
+	ExpiringExplicitlyRequested bool
+
+	Telemetry ghtelemetry.InvocationRecorder
+
+	// AuthFlow is indirected so tests can stub the interactive authorization. When nil, authflow.AuthFlow is used.
+	AuthFlow func(*http.Client, string, *iostreams.IOStreams, string, []string, bool, browser.Browser, bool, bool) (*authflow.AuthResult, error)
+
+	sshContext ssh.Context
+}
+
+// ShouldCopyToClipboard resolves an explicit flag value before falling back to configuration.
+func ShouldCopyToClipboard(cfg gh.Config, flagValue *bool) bool {
+	if flagValue != nil {
+		return *flagValue
+	}
+	return cfg.Clipboard().Value == "enabled"
+}
+
+// ShouldUseExpiring resolves whether to prefer expiring credentials that gh refreshes automatically. An explicit
+// preference wins; otherwise it falls back to the expiring_credentials config setting for the host.
+func ShouldUseExpiring(cfg gh.Config, flagValue *bool, hostname string) bool {
+	if flagValue != nil {
+		return *flagValue
+	}
+	return cfg.ExpiringCredentials(hostname).Value == "enabled"
 }
 
 func Login(opts *LoginOptions) error {
@@ -39,170 +82,279 @@ func Login(opts *LoginOptions) error {
 	httpClient := opts.HTTPClient
 	cs := opts.IO.ColorScheme()
 
-	var gitProtocol string
-	if opts.Interactive {
-		var proto string
-		err := prompt.SurveyAskOne(&survey.Select{
-			Message: "What is your preferred protocol for Git operations?",
-			Options: []string{
-				"HTTPS",
-				"SSH",
-			},
-		}, &proto)
+	// Choose how to authenticate before anything that depends on expiring intent. A pasted token can never be
+	// expiring, so the effective intent is only known once the method is chosen.
+	var authMode int
+	if opts.Web || opts.ExpiringExplicitlyRequested {
+		authMode = 0
+	} else if opts.Interactive {
+		options := []string{"Login with a web browser", "Paste an authentication token"}
+		var err error
+		authMode, err = opts.Prompter.Select(
+			"How would you like to authenticate GitHub CLI?",
+			options[0],
+			options)
 		if err != nil {
-			return fmt.Errorf("could not prompt: %w", err)
+			return err
 		}
+	}
+	expiring := opts.Expiring && authMode == 0
+
+	// Begin the auth-state telemetry event. It is nil for disabled telemetry or enterprise hosts, and all event methods
+	// are nil-tolerant, so the calls below stay unconditional.
+	authEvent := BeginAuthTelemetry(opts.Telemetry, "login", hostname, expiring)
+
+	gitProtocol := strings.ToLower(opts.GitProtocol)
+	if opts.Interactive && gitProtocol == "" {
+		options := []string{
+			"HTTPS",
+			"SSH",
+		}
+		result, err := opts.Prompter.Select(
+			"What is your preferred protocol for Git operations on this host?",
+			options[0],
+			options)
+		if err != nil {
+			return err
+		}
+		proto := options[result]
 		gitProtocol = strings.ToLower(proto)
 	}
 
 	var additionalScopes []string
 
-	credentialFlow := &GitCredentialFlow{Executable: opts.Executable}
+	// Record the selected git operations protocol for every sign-in, before any prompt.
+	authEvent.RecordGitProtocol(gitProtocol)
+
+	// Record the configured credential helper up front, before any prompt, so this telemetry is captured for every
+	// sign-in, including non-interactive and SSH flows that never reach the prompt.
+	authEvent.RecordHelperBefore(opts.CredentialFlow.DetectConfiguredHelper(hostname))
+
 	if opts.Interactive && gitProtocol == "https" {
-		if err := credentialFlow.Prompt(hostname); err != nil {
+		err := opts.CredentialFlow.Prompt(hostname, expiring)
+		if errors.Is(err, ErrExpiringSetupCredHelperCancelled) {
+			authEvent.RecordExpiringSetupCancelled(true)
+			return cmdutil.CancelError
+		}
+		if err != nil {
 			return err
 		}
-		additionalScopes = append(additionalScopes, credentialFlow.Scopes()...)
+		additionalScopes = append(additionalScopes, opts.CredentialFlow.Scopes()...)
 	}
 
 	var keyToUpload string
-	if opts.Interactive && gitProtocol == "ssh" {
-		pubKeys, err := opts.sshContext.localPublicKeys()
+	keyTitle := defaultSSHKeyTitle
+	if opts.Interactive && !opts.SkipSSHKeyPrompt && gitProtocol == "ssh" {
+		pubKeys, err := opts.sshContext.LocalPublicKeys()
 		if err != nil {
 			return err
 		}
 
 		if len(pubKeys) > 0 {
-			var keyChoice int
-			err := prompt.SurveyAskOne(&survey.Select{
-				Message: "Upload your SSH public key to your GitHub account?",
-				Options: append(pubKeys, "Skip"),
-			}, &keyChoice)
+			options := append(pubKeys, "Skip")
+			keyChoice, err := opts.Prompter.Select(
+				"Upload your SSH public key to your GitHub account?",
+				options[0],
+				options)
 			if err != nil {
-				return fmt.Errorf("could not prompt: %w", err)
+				return err
 			}
 			if keyChoice < len(pubKeys) {
 				keyToUpload = pubKeys[keyChoice]
 			}
-		} else {
-			var err error
-			keyToUpload, err = opts.sshContext.generateSSHKey()
+		} else if opts.sshContext.HasKeygen() {
+			sshChoice, err := opts.Prompter.Confirm("Generate a new SSH key to add to your GitHub account?", true)
 			if err != nil {
 				return err
 			}
-		}
-	}
-	if keyToUpload != "" {
-		additionalScopes = append(additionalScopes, "admin:public_key")
-	}
 
-	var authMode int
-	if opts.Web {
-		authMode = 0
-	} else {
-		err := prompt.SurveyAskOne(&survey.Select{
-			Message: "How would you like to authenticate GitHub CLI?",
-			Options: []string{
-				"Login with a web browser",
-				"Paste an authentication token",
-			},
-		}, &authMode)
-		if err != nil {
-			return fmt.Errorf("could not prompt: %w", err)
+			if sshChoice {
+				passphrase, err := opts.Prompter.Password(
+					"Enter a passphrase for your new SSH key (Optional):")
+				if err != nil {
+					return err
+				}
+				keyPair, err := opts.sshContext.GenerateSSHKey("id_ed25519", passphrase)
+				if err != nil {
+					return err
+				}
+				keyToUpload = keyPair.PublicKeyPath
+			}
+		}
+
+		if keyToUpload != "" {
+			var err error
+			keyTitle, err = opts.Prompter.Input(
+				"Title for your SSH key:", defaultSSHKeyTitle)
+			if err != nil {
+				return err
+			}
+
+			additionalScopes = append(additionalScopes, "admin:public_key")
 		}
 	}
 
 	var authToken string
-	userValidated := false
+	var username string
+	var refreshableCredential *gh.Credential
 
 	if authMode == 0 {
-		var err error
-		authToken, err = authflow.AuthFlowWithConfig(cfg, opts.IO, hostname, "", append(opts.Scopes, additionalScopes...))
+		authFlow := opts.AuthFlow
+		if authFlow == nil {
+			authFlow = authflow.AuthFlow
+		}
+		result, err := authFlow(opts.PlainHTTPClient, hostname, opts.IO, "", append(opts.Scopes, additionalScopes...), opts.Interactive, opts.Browser, opts.CopyToClipboard, expiring)
 		if err != nil {
 			return fmt.Errorf("failed to authenticate via web browser: %w", err)
 		}
-		userValidated = true
+		authToken = result.Token
+		username = result.Username
+		refreshableCredential = result.Refreshable
+		fmt.Fprintf(opts.IO.ErrOut, "%s Authentication complete.\n", cs.SuccessIcon())
 	} else {
 		minimumScopes := append([]string{"repo", "read:org"}, additionalScopes...)
 		fmt.Fprint(opts.IO.ErrOut, heredoc.Docf(`
 			Tip: you can generate a Personal Access Token here https://%s/settings/tokens
 			The minimum required scopes are %s.
-		`, hostname, scopesSentence(minimumScopes, ghinstance.IsEnterprise(hostname))))
+		`, hostname, scopesSentence(minimumScopes)))
 
-		err := prompt.SurveyAskOne(&survey.Password{
-			Message: "Paste your authentication token:",
-		}, &authToken, survey.WithValidator(survey.Required))
+		var err error
+		authToken, err = opts.Prompter.AuthToken()
 		if err != nil {
-			return fmt.Errorf("could not prompt: %w", err)
+			return err
 		}
 
 		if err := HasMinimumScopes(httpClient, hostname, authToken); err != nil {
 			return fmt.Errorf("error validating token: %w", err)
 		}
-
-		if err := cfg.Set(hostname, "oauth_token", authToken); err != nil {
-			return err
-		}
 	}
 
-	var username string
-	if userValidated {
-		username, _ = cfg.Get(hostname, "user")
-	} else {
-		apiClient := api.NewClientFromHTTP(httpClient)
+	// Record the server's issuance outcome as soon as the auth flow returns. It is independent of local persistence, so
+	// a later storage failure must not hide that an expiring, refreshable token was issued.
+	authEvent.RecordExpiringReceived(refreshableCredential != nil)
+
+	if username == "" {
 		var err error
-		username, err = api.CurrentLoginName(apiClient, hostname)
+		username, err = GetCurrentLogin(httpClient, hostname, authToken)
 		if err != nil {
-			return fmt.Errorf("error using api: %w", err)
-		}
-
-		err = cfg.Set(hostname, "user", username)
-		if err != nil {
-			return err
+			return fmt.Errorf("error retrieving current user: %w", err)
 		}
 	}
+
+	// Get these users before adding the new one, so that we can
+	// check whether the user was already logged in later.
+	//
+	// In this case we ignore the error if the host doesn't exist
+	// because that can occur when the user is logging into a host
+	// for the first time.
+	usersForHost := cfg.UsersForHost(hostname)
+	userWasAlreadyLoggedIn := slices.Contains(usersForHost, username)
 
 	if gitProtocol != "" {
 		fmt.Fprintf(opts.IO.ErrOut, "- gh config set -h %s git_protocol %s\n", hostname, gitProtocol)
-		err := cfg.Set(hostname, "git_protocol", gitProtocol)
-		if err != nil {
-			return err
-		}
 		fmt.Fprintf(opts.IO.ErrOut, "%s Configured git protocol\n", cs.SuccessIcon())
 	}
 
-	err := cfg.Write()
+	var insecureStorageUsed bool
+	var err error
+	if refreshableCredential != nil {
+		insecureStorageUsed, err = cfg.LoginRefreshable(hostname, username, *refreshableCredential, gitProtocol, opts.SecureStorage)
+	} else {
+		insecureStorageUsed, err = cfg.Login(hostname, username, authToken, gitProtocol, opts.SecureStorage)
+	}
 	if err != nil {
 		return err
 	}
+	if insecureStorageUsed {
+		fmt.Fprintf(opts.IO.ErrOut, "%s Authentication credentials saved in plain text\n", cs.Yellow("!"))
+	}
 
-	if credentialFlow.ShouldSetup() {
-		err := credentialFlow.Setup(hostname, username, authToken)
+	authEvent.RecordStorage(insecureStorageUsed)
+
+	// Record success as soon as the credential is persisted. The git credential-helper setup and SSH key upload below
+	// are separate side effects whose failure must not retract a credential that was already stored successfully.
+	authEvent.RecordSuccess()
+
+	// Expiring tokens are a preference, not a guarantee: the server decides based on its own and the OAuth app
+	// configuration, so it may issue a refreshable token without being asked or a non-expiring one despite the request.
+	switch {
+	case refreshableCredential != nil && !expiring:
+		fmt.Fprintf(opts.IO.ErrOut, "%s Host issues expiring refreshable token\n", cs.WarningIcon())
+	case refreshableCredential != nil:
+		fmt.Fprintf(opts.IO.ErrOut, "%s Received expiring refreshable token\n", cs.SuccessIcon())
+	case expiring:
+		fmt.Fprintf(opts.IO.ErrOut, "%s Host did not issue an expiring refreshable token\n", cs.WarningIcon())
+	}
+
+	if opts.CredentialFlow.ShouldSetup() {
+		warning, err := opts.CredentialFlow.Setup(hostname, username, authToken, refreshableCredential != nil)
 		if err != nil {
 			return err
+		}
+		if warning != "" {
+			fmt.Fprintf(opts.IO.ErrOut, "%s %s\n", cs.WarningIcon(), warning)
 		}
 	}
 
+	// Record the final helper state for every sign-in. For non-interactive and SSH flows no setup runs, so this equals
+	// the before value (gh observed the helper and changed nothing); for interactive HTTPS it reflects any setup. It is
+	// derived from the flow's decisions rather than re-reading git configuration.
+	authEvent.RecordHelperAfter(opts.CredentialFlow.ResultingHelperCategory())
+
 	if keyToUpload != "" {
-		err := sshKeyUpload(httpClient, hostname, keyToUpload)
+		uploaded, err := sshKeyUpload(httpClient, hostname, keyToUpload, keyTitle)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(opts.IO.ErrOut, "%s Uploaded the SSH key to your GitHub account: %s\n", cs.SuccessIcon(), cs.Bold(keyToUpload))
+
+		if uploaded {
+			fmt.Fprintf(opts.IO.ErrOut, "%s Uploaded the SSH key to your GitHub account: %s\n", cs.SuccessIcon(), cs.Bold(keyToUpload))
+		} else {
+			fmt.Fprintf(opts.IO.ErrOut, "%s SSH key already existed on your GitHub account: %s\n", cs.SuccessIcon(), cs.Bold(keyToUpload))
+		}
 	}
 
 	fmt.Fprintf(opts.IO.ErrOut, "%s Logged in as %s\n", cs.SuccessIcon(), cs.Bold(username))
+	if userWasAlreadyLoggedIn {
+		fmt.Fprintf(opts.IO.ErrOut, "%s You were already logged in to this account\n", cs.WarningIcon())
+	}
+
 	return nil
 }
 
-func scopesSentence(scopes []string, isEnterprise bool) string {
+func scopesSentence(scopes []string) string {
 	quoted := make([]string, len(scopes))
 	for i, s := range scopes {
 		quoted[i] = fmt.Sprintf("'%s'", s)
-		if s == "workflow" && isEnterprise {
-			// remove when GHE 2.x reaches EOL
-			quoted[i] += " (GHE 3.0+)"
-		}
 	}
 	return strings.Join(quoted, ", ")
+}
+
+func sshKeyUpload(httpClient *http.Client, hostname, keyFile string, title string) (bool, error) {
+	f, err := os.Open(keyFile)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+
+	return add.SSHKeyUpload(httpClient, hostname, f, title)
+}
+
+// GetCurrentLogin returns the login of the user the token belongs to.
+//
+// The token is passed explicitly because this runs before the token is stored in config, so
+// the transport has nothing to attach. The transport only sets Authorization when it is
+// absent, so the header set here wins.
+func GetCurrentLogin(httpClient *http.Client, hostname, authToken string) (string, error) {
+	var result struct{ Viewer struct{ Login string } }
+
+	// TODO(api-client-rollout)
+	// This line of code is part of a mechanical roll out of the api client.
+	// As a follow up, consider whether the api client can be injected to this call site, rather than constructed
+	err := api.NewClientFromHTTP(httpClient).GraphQL(hostname, `query UserCurrent{viewer{login}}`, nil, &result,
+		api.WithHeader("Authorization", "token "+authToken))
+	if err != nil {
+		return "", err
+	}
+	return result.Viewer.Login, nil
 }
